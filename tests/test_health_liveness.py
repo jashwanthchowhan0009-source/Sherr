@@ -136,3 +136,11 @@ def test_the_boot_drain_cannot_hold_the_port_closed():
     src = inspect.getsource(main.lifespan)
     assert "wait_for" in src and "DRAIN_BOOT_BUDGET_S" in src
     assert main.DRAIN_BOOT_BUDGET_S > 0
+
+
+def test_health_and_root_answer_head(app):
+    """Uptime pingers (UptimeRobot's default) send HEAD. A GET-only FastAPI
+    route answers HEAD with 405, which the pinger records as an outage."""
+    _main, client = app
+    assert client.head("/health").status_code == 200
+    assert client.head("/").status_code == 200

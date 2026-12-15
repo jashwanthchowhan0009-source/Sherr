@@ -1,13 +1,14 @@
 name: keep-alive
 
-# Backup keep-alive: pings the live backend's lightweight root (/) every ~5 min
+# Backup keep-alive: pings the live backend's /health every ~5 min
 # so the free Render instance doesn't sleep (free web services idle out after
 # ~15 min). NOTE: GitHub's scheduled crons are throttled/de-prioritised on
 # low-traffic repos and can drift to hours between runs — so this is only a
 # BACKUP. The primary keep-alive is an external uptime pinger (e.g. UptimeRobot)
 # hitting the same URL every 5 min, which fires reliably.
 #
-# Pinging "/" (not "/health") keeps it cheap — no DB queries, just wakes the dyno.
+# Pings /health: it does no I/O, and unlike "/" (which serves the SPA HTML when
+# the frontend is bundled) it always answers JSON with status:ok.
 # The job FAILS if the service is unreachable or doesn't report status:ok, which
 # sends the usual GitHub failed-workflow notification (doubles as an uptime check).
 #
@@ -27,12 +28,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Ping /
+      - name: Ping /health
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://sherrbyte-api.onrender.com' }}
         run: |
           set -euo pipefail
-          url="${BACKEND_URL%/}/"
+          url="${BACKEND_URL%/}/health"
           echo "Pinging $url"
           # Retry a few times: a slept free instance cold-starts (~30s+).
           for attempt in 1 2 3 4; do
