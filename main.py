@@ -2392,12 +2392,20 @@ async def _collect_news_cycle():
         except Exception as e:
             log.warning("[STORY] linking failed: %s", e)
 
-        # Stats
-        for pid in range(1, 10):
-            cnt = conn.execute(
-                "SELECT COUNT(*) as c FROM articles WHERE pillar_id=?", (pid,)
-            ).fetchone()["c"]
-            log.info("  Pillar %d [%s]: %d", pid, PILLARS[pid]["slug"], cnt)
+        # Stats. One GROUP BY, off the loop. This was nine sequential COUNT(*)
+        # round trips on the event loop at the end of every cycle; on a large
+        # corpus over the pooler that stalled the loop long enough for Render's
+        # 5s health probe to time out and mark the instance failed.
+        def _pillar_counts() -> dict:
+            return {r["pillar_id"]: r["c"] for r in conn.execute(
+                "SELECT pillar_id, COUNT(*) AS c FROM articles GROUP BY pillar_id")}
+        try:
+            counts = await loop.run_in_executor(None, _pillar_counts)
+            for pid in range(1, 10):
+                log.info("  Pillar %d [%s]: %d", pid, PILLARS[pid]["slug"],
+                         counts.get(pid, 0))
+        except Exception as e:
+            log.warning("[CYCLE] pillar counts failed: %s", e)
 
         conn.close()
         log.info("[CRON] Cycle complete")
@@ -3013,7 +3021,7 @@ def auth_rate_limit(*keys: str) -> None:
 
 @app.post("/auth/login")
 @app.post("/login")
-async def login(req: LoginReq, request: Request):
+def login(req: LoginReq, request: Request):
     email = norm_email(req.email)
     auth_rate_limit(f"ip:{_client_ip(request)}", f"acct:{email}")
     conn = get_db()
@@ -3048,7 +3056,7 @@ async def register(req: SignupReq):
 
 
 @app.post("/auth/refresh")
-async def auth_refresh(req: RefreshReq):
+def auth_refresh(req: RefreshReq):
     """Swap a valid refresh token for a fresh access token (and rotate the
     refresh token). This is what keeps a login durable: the client calls it on a
     401 instead of dropping the user to sign-in. A signature/expiry failure is a
@@ -3068,7 +3076,7 @@ async def auth_refresh(req: RefreshReq):
 
 @app.post("/auth/logout")
 @app.post("/logout")
-async def auth_logout(authorization: str = Header("")):
+def auth_logout(authorization: str = Header("")):
     """Revoke every token this account holds, on every device.
 
     Bumping `users.token_version` is the only way a stateless HMAC can be
@@ -3098,7 +3106,7 @@ async def auth_logout(authorization: str = Header("")):
 # The onboarding form has always called this while the reader types a handle;
 # the route never existed, so every check 404'd and the hint silently vanished.
 @app.get("/auth/check-username")
-async def check_username(u: str = Query("")):
+def check_username(u: str = Query("")):
     uname = norm_username(u)
     if not _USERNAME_RE.match(uname):
         return {"username": uname, "valid": False, "available": False}
@@ -3216,7 +3224,7 @@ async def forgot_password(req: ForgotPasswordReq, request: Request):
 
 
 @app.post("/reset-password")
-async def reset_password(req: ResetPasswordReq, request: Request):
+def reset_password(req: ResetPasswordReq, request: Request):
     email = norm_email(req.email)
     auth_rate_limit(f"reset-ip:{_client_ip(request)}")
     if len(req.password or "") < MIN_PASSWORD_LEN:
@@ -3343,7 +3351,7 @@ _USER_OWNED_TABLES = ("user_preferences", "user_interactions", "bookmarks",
 
 @app.post("/account/delete")
 @app.delete("/account")
-async def account_delete(authorization: str = Header("")):
+def account_delete(authorization: str = Header("")):
     """Delete the account and every row belonging to it. Irreversible.
 
     The client has offered this since launch and the endpoint did not exist, so
@@ -3880,7 +3888,7 @@ def insight_row_to_dict(row) -> dict:
 
 # ─── P0.5 — originality audit ─────────────────────────────────────────────────
 @app.get("/admin/originality")
-async def admin_originality(x_admin_token: str = Header(""), token: str = Query("")):
+def admin_originality(x_admin_token: str = Header(""), token: str = Query("")):
     """Counts by publish status plus the gate's own metrics.
 
     This is the launch checklist in one call: `blocked_originality` and
@@ -4576,7 +4584,7 @@ async def quote(symbols: str = Query(""), authorization: str = Header("")):
 
 
 @app.post("/interact")
-async def interact(req: InteractReq, authorization: str = Header("")):
+def interact(req: InteractReq, authorization: str = Header("")):
     uid = get_current_user(authorization)
     if req.action not in ("like", "dislike", "save", "read", "quiz_complete"):
         raise HTTPException(400, "Invalid action")
@@ -4634,7 +4642,7 @@ async def search(request: Request, q: str = Query(""),
 
 
 @app.get("/stats/categories")
-async def stats_categories(scope: str = Query(""), authorization: str = Header("")):
+def stats_categories(scope: str = Query(""), authorization: str = Header("")):
     """Per-pillar published-article counts for the Explore category badges.
 
     The frontend shows this total beside each Explore category heading; without
@@ -4658,7 +4666,7 @@ async def stats_categories(scope: str = Query(""), authorization: str = Header("
 
 
 @app.get("/me")
-async def get_me(authorization: str = Header("")):
+def get_me(authorization: str = Header("")):
     uid = require_user(authorization)
     conn = get_db()
     user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
@@ -4741,7 +4749,7 @@ def _streak_runs(day_set: set):
 
 
 @app.get("/me/analytics")
-async def me_analytics(authorization: str = Header("")):
+def me_analytics(authorization: str = Header("")):
     """Real reading insights for the Profile surface — the endpoint the frontend
     already called but that never existed, which is why Profile showed
     "No data yet" for every reader.
@@ -4822,7 +4830,7 @@ async def me_analytics(authorization: str = Header("")):
 
 
 @app.get("/me/activity")
-async def me_activity(limit: int = Query(8, ge=1, le=50),
+def me_activity(limit: int = Query(8, ge=1, le=50),
                       authorization: str = Header("")):
     """Recent reading activity for the Profile list, shaped as the frontend's
     activity rows expect (id / headline / image_url / category / updated_at)."""
@@ -4847,7 +4855,7 @@ async def me_activity(limit: int = Query(8, ge=1, le=50),
 
 
 @app.put("/me")
-async def update_profile(req: UpdateProfileReq, authorization: str = Header("")):
+def update_profile(req: UpdateProfileReq, authorization: str = Header("")):
     # require_user, NOT get_current_user: the lenient path returns anonymous
     # uid=1 on a missing/expired token, so an edit made with a stale session was
     # silently written to the shared anonymous row — the reader's bio "vanished"
@@ -4968,7 +4976,7 @@ def resolve_topic_pillar(topic: str) -> int:
 
 
 @app.get("/me/topics")
-async def read_topics(authorization: str = Header("")):
+def read_topics(authorization: str = Header("")):
     """The reader's saved selection, split the way the screen renders it.
 
     The client had no way to ask for this: it read preferences off /me, which
@@ -5010,7 +5018,7 @@ async def get_bookmarks(request: Request, authorization: str = Header("")):
 
 
 @app.post("/bookmarks/{article_id}")
-async def toggle_bookmark(article_id: int, authorization: str = Header("")):
+def toggle_bookmark(article_id: int, authorization: str = Header("")):
     uid = get_current_user(authorization)
     conn = get_db()
     existing = conn.execute(
@@ -5033,7 +5041,7 @@ async def toggle_bookmark(article_id: int, authorization: str = Header("")):
 # server, so counts stayed blank and the comment box was inert. Likes live in
 # user_interactions (action='like'); comments in article_comments.
 @app.get("/signal/counts")
-async def signal_counts(ids: str = Query(""), authorization: str = Header("")):
+def signal_counts(ids: str = Query(""), authorization: str = Header("")):
     """Aggregate {likes, comments} per article id. Anonymous-readable."""
     id_list = [int(x) for x in ids.split(",") if x.strip().isdigit()][:100]
     if not id_list:
@@ -5060,7 +5068,7 @@ async def signal_counts(ids: str = Query(""), authorization: str = Header("")):
 
 
 @app.get("/signal/comments/{article_id}")
-async def signal_comments(article_id: int, authorization: str = Header("")):
+def signal_comments(article_id: int, authorization: str = Header("")):
     """Comment thread for one article, newest last. Anonymous-readable."""
     conn = get_db()
     try:
@@ -5129,7 +5137,7 @@ async def signal_post_comment(req: CommentReq, authorization: str = Header("")):
 
 
 @app.post("/signal/like/{article_id}")
-async def signal_like(article_id: int, authorization: str = Header("")):
+def signal_like(article_id: int, authorization: str = Header("")):
     """Toggle the caller's like on an article; returns the fresh aggregate.
 
     user_interactions has no unique key, so a plain toggle would leave duplicate
@@ -5253,7 +5261,7 @@ def _notify(conn, uid: int, *, kind: str, title: str, body: str = "",
 
 
 @app.post("/api/notifications/register")
-async def register_push(req: RegisterPushReq, authorization: str = Header("")):
+def register_push(req: RegisterPushReq, authorization: str = Header("")):
     """Store this device's FCM token for the signed-in user. Reassigns the token
     to the current user if it was registered to another account on this device."""
     uid = require_user(authorization)
@@ -5314,7 +5322,7 @@ def _suggestions_for(conn, uid: int) -> list:
 
 
 @app.get("/notifications")
-async def get_notifications(authorization: str = Header("")):
+def get_notifications(authorization: str = Header("")):
     """The bell's inbox: real per-user notifications first (with read state),
     then topic suggestions. `unread` is the badge count."""
     uid = get_current_user(authorization)
@@ -5341,7 +5349,7 @@ async def get_notifications(authorization: str = Header("")):
 
 
 @app.get("/notifications/unread-count")
-async def notifications_unread(authorization: str = Header("")):
+def notifications_unread(authorization: str = Header("")):
     uid = get_current_user(authorization)
     conn = get_db()
     try:
@@ -5354,7 +5362,7 @@ async def notifications_unread(authorization: str = Header("")):
 
 
 @app.post("/notifications/read")
-async def notifications_mark_read(req: MarkReadReq = None,
+def notifications_mark_read(req: MarkReadReq = None,
                                   authorization: str = Header("")):
     """Mark notifications read. Empty/absent ids = mark every unread one read."""
     uid = require_user(authorization)
@@ -6890,7 +6898,7 @@ async def body_reprocess_job() -> None:
 
 
 @app.get("/admin/why-empty")
-async def admin_why_empty(x_admin_token: str = Header(""), token: str = Query("")):
+def admin_why_empty(x_admin_token: str = Header(""), token: str = Query("")):
     """One call that answers "why does the app look broken".
 
     Four independent things make a card look wrong, and they have four different
@@ -6960,7 +6968,7 @@ async def admin_why_empty(x_admin_token: str = Header(""), token: str = Query(""
 
 
 @app.get("/admin/published-at")
-async def admin_published_at(x_admin_token: str = Header(""), token: str = Query("")):
+def admin_published_at(x_admin_token: str = Header(""), token: str = Query("")):
     """Is ingest stalled, or was the feed just mis-sorted?
 
     The newest published_at answers that directly: a stamp from minutes ago
@@ -7234,7 +7242,7 @@ async def admin_research(x_admin_token: str = Header(""), token: str = Query("")
 
 
 @app.get("/admin/body-audit")
-async def admin_body_audit(x_admin_token: str = Header(""), token: str = Query("")):
+def admin_body_audit(x_admin_token: str = Header(""), token: str = Query("")):
     """What is actually in every article body, counted by state.
 
     original    — AI-written, ours
@@ -7922,7 +7930,7 @@ async def admin_sherr_i_doctor(
 
 
 @app.get("/admin/feed-doctor")
-async def admin_feed_doctor(x_admin_token: str = Header(""), token: str = Query("")):
+def admin_feed_doctor(x_admin_token: str = Header(""), token: str = Query("")):
     """Why is the home feed empty?
 
     /feed serves `ai_processed=1 AND status='published'`, so a feed can be empty
@@ -8078,7 +8086,7 @@ async def admin_publish_pending(
 
 
 @app.post("/admin/relink")
-async def admin_relink(x_admin_token: str = Header("")):
+def admin_relink(x_admin_token: str = Header("")):
     """Recompute all story threads on demand."""
     _check_admin(x_admin_token)
     conn = get_db()
@@ -8088,7 +8096,7 @@ async def admin_relink(x_admin_token: str = Header("")):
 
 
 @app.post("/admin/rescope")
-async def admin_rescope(x_admin_token: str = Header("")):
+def admin_rescope(x_admin_token: str = Header("")):
     """Re-bucket every article into local / national / global with the current
     classifier, so the Explore region tabs work on existing rows immediately.
     Cheap and AI-free — recomputes from the headline + body text.
@@ -8174,7 +8182,7 @@ def _live_thread_ids(conn, article_id: int, window_days: int = STORY_WINDOW_DAYS
 
 
 @app.get("/story/{article_id}")
-async def get_story(article_id: int):
+def get_story(article_id: int):
     """Return the chronological story thread ("string") an article belongs to.
 
     Prefers a precomputed thread (story_id from link_stories); if none exists
@@ -8239,7 +8247,9 @@ async def get_story(article_id: int):
     return {"story_id": sid, "count": len(thread), "thread": thread}
 
 
-@app.get("/health")
+# GET and HEAD: uptime pingers (UptimeRobot's default) send HEAD, and a
+# GET-only FastAPI route answers HEAD with 405, which reads as "down".
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     """LIVENESS ONLY. No database, no upstream, no I/O of any kind.
 
@@ -8755,7 +8765,7 @@ async def legacy_byte_root():
     return RedirectResponse(url="/myfeed", status_code=301)
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 async def spa_root():
     html = _index_html()
     if not html:
